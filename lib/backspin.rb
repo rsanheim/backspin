@@ -56,6 +56,7 @@ module Backspin
     end
 
     def reset_configuration!
+      @recordings = nil
       @configuration = Configuration.new
     end
 
@@ -178,8 +179,12 @@ module Backspin
     private
 
     def perform_capture(record_name, mode:, matcher:, filter:, filter_on:, &block)
+      # The logger may write to a captured stream. Wait for the outermost capture to restore it.
+      outermost = !@capture_warnings
+      @capture_warnings ||= []
+
       record_path = Record.build_record_path(record_name)
-      mode = determine_mode(mode, record_path)
+      mode, source = determine_mode(mode, record_path)
       validate_mode!(mode)
 
       record = Record.load_or_create(record_path)
@@ -195,14 +200,21 @@ module Backspin
         raise ArgumentError, "Unknown mode: #{mode}"
       end
 
+      track_recording(record, source) if result.recorded?
       raise_on_verification_failure!(result)
 
       result
+    ensure
+      if outermost
+        warnings = @capture_warnings
+        @capture_warnings = nil
+        warnings.each { |path| warn_overwrite(path) }
+      end
     end
 
     def perform_command_run(command, name:, env:, stdin:, mode:, matcher:, filter:, filter_on:)
       record_path = Record.build_record_path(name)
-      mode = determine_mode(mode, record_path)
+      mode, source = determine_mode(mode, record_path)
       validate_mode!(mode)
 
       record = Record.load_or_create(record_path)
@@ -214,6 +226,7 @@ module Backspin
         actual_snapshot, output = capture_command_snapshot(command, normalized_env, stdin)
         record.set_snapshot(actual_snapshot)
         record.save(filter: filter)
+        track_recording(record, source)
         BackspinResult.new(
           mode: :record,
           record_path: record.path,
@@ -302,17 +315,37 @@ module Backspin
     end
 
     def determine_mode(mode_option, record_path)
-      return mode_option if mode_option && mode_option != :auto
+      return [mode_option, :explicit] if mode_option && mode_option != :auto
 
       env_mode = mode_from_env
       if env_mode && env_mode != :auto
         configuration.logger&.debug { "event=mode_resolved mode=#{env_mode} source=env record=#{record_path}" }
-        return env_mode
+        return [env_mode, :env]
       end
 
       resolved = File.exist?(record_path) ? :verify : :record
       configuration.logger&.debug { "event=mode_resolved mode=#{resolved} source=auto record=#{record_path}" }
-      resolved
+      [resolved, :auto]
+    end
+
+    def track_recording(record, source)
+      @recordings ||= {}
+      key = [Process.pid, File.absolute_path(record.path)]
+      if record.record_count == 1 || !@recordings.key?(key)
+        @recordings[key] = :recorded
+      elsif source == :env && @recordings[key] == :recorded && configuration.logger
+        @recordings[key] = :warned
+        warn_overwrite(record.path)
+      end
+    end
+
+    def warn_overwrite(path)
+      return @capture_warnings << path if @capture_warnings
+
+      configuration.logger&.warn do
+        "event=record_overwritten record=#{path.inspect} " \
+          'message="BACKSPIN_MODE=record overwrote a snapshot recorded earlier in this process. Use mode: :verify to check it."'
+      end
     end
 
     def mode_from_env

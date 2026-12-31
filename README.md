@@ -150,6 +150,10 @@ Precedence (highest to lowest):
 
 Allowed values: `auto`, `record`, `verify` (case-insensitive). Invalid values raise `ArgumentError`.
 
+With `BACKSPIN_MODE=record`, two calls sharing a record name both write to the file. Backspin warns once per path when the override overwrites a snapshot already recorded in this process. The last write wins and `verified?` stays `nil`.
+
+To check a second command against the saved snapshot, pass `mode: :verify` on the second call. To compare two live commands without a file, use `Backspin.compare`.
+
 ### Record Metadata
 
 Backspin writes records using `format_version: "4.1"` with top-level metadata:

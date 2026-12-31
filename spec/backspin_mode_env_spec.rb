@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "stringio"
 
 RSpec.describe "BACKSPIN_MODE environment variable" do
   around do |example|
@@ -30,6 +31,7 @@ RSpec.describe "BACKSPIN_MODE environment variable" do
 
   context "BACKSPIN_MODE forces mode for run" do
     it "forces record mode (re-records instead of verifying)" do
+      Backspin.configuration.logger = nil
       Backspin.run(["echo", "original"], name: "env_record_run", mode: :record)
 
       ENV["BACKSPIN_MODE"] = "record"
@@ -53,6 +55,8 @@ RSpec.describe "BACKSPIN_MODE environment variable" do
 
   context "BACKSPIN_MODE forces mode for capture" do
     it "forces record mode (re-records instead of verifying)" do
+      log = StringIO.new
+      Backspin.configuration.logger = Logger.new(log, level: Logger::WARN)
       Backspin.capture("env_record_capture") do
         puts "original"
       end
@@ -65,6 +69,7 @@ RSpec.describe "BACKSPIN_MODE environment variable" do
 
       expect(result).to be_recorded
       expect(result.actual.stdout).to eq("re-recorded\n")
+      expect(log.string).to include("BACKSPIN_MODE=record", "env_record_capture.yml")
     end
 
     it "forces verify mode" do
@@ -79,6 +84,76 @@ RSpec.describe "BACKSPIN_MODE environment variable" do
       end
 
       expect(result).to be_verified
+    end
+  end
+
+  context "when BACKSPIN_MODE=record overwrites a record" do
+    it "warns once per path without logging command data or changing the write" do
+      ENV["BACKSPIN_MODE"] = "record"
+      log = StringIO.new
+      Backspin.configuration.logger = Logger.new(log, level: Logger::WARN)
+
+      Backspin.run(["echo", "first-output"], name: "shared")
+      expect(log.string).to be_empty
+
+      result = Backspin.run(["echo", "second-output"], name: "shared", env: {"KEY" => "env-value"}, stdin: "input-data")
+      expect(result).to be_recorded
+      expect(result.verified?).to be_nil
+      data = YAML.load_file(result.record_path)
+      expect(data["record_count"]).to eq(2)
+      expect(data.dig("snapshot", "stdout")).to eq("second-output\n")
+      expect(log.string).to include("WARN", "BACKSPIN_MODE=record", "shared.yml")
+      expect(log.string).not_to match(/first-output|second-output|env-value|input-data/)
+
+      Backspin.run(["echo", "third"], name: "shared")
+      expect(log.string.lines.size).to eq(1)
+    end
+
+    it "tracks capture and block runs together, but respects explicit modes" do
+      ENV["BACKSPIN_MODE"] = " Record "
+      log = StringIO.new
+      Backspin.configuration.logger = Logger.new(log, level: Logger::WARN)
+
+      Backspin.capture("block") { puts "first" }
+      Backspin.capture("block", mode: :record) { puts "second" }
+      Backspin.capture("block", mode: :verify) { puts "second" }
+      expect(log.string).to be_empty
+
+      result = Backspin.run(name: "block") { puts "third" }
+      expect(result.actual.stdout).to eq("third\n")
+      expect(log.string).to include("BACKSPIN_MODE=record", "block.yml")
+    end
+
+    it "keeps the warning out of an enclosing capture" do
+      ENV["BACKSPIN_MODE"] = "record"
+      Backspin.configuration.logger = Logger.new($stdout, level: Logger::WARN)
+      Backspin.capture("inner") { puts "first" }
+
+      expect {
+        outer = Backspin.capture("outer") do
+          Backspin.capture("inner") { puts "second" }
+          puts "outer"
+        end
+        expect(outer.actual.stdout).to eq("outer\n")
+      }.to output(/BACKSPIN_MODE=record/).to_stdout_from_any_process
+    end
+
+    it "ignores earlier runs, other directories and failed writes" do
+      dir = Backspin.configuration.backspin_dir
+      Backspin.capture("sample") { puts "old" }
+      Backspin.reset_configuration!
+      ENV["BACKSPIN_MODE"] = "record"
+      log = StringIO.new
+      Backspin.configuration.logger = Logger.new(log, level: Logger::WARN)
+
+      Backspin.configuration.backspin_dir = dir
+      Backspin.capture("sample") { puts "new" }
+      expect {
+        Backspin.capture("sample", filter: ->(_) { raise "failed" }) { puts "discard" }
+      }.to raise_error("failed")
+      Backspin.configuration.backspin_dir = dir.join("other")
+      Backspin.capture("sample") { puts "other" }
+      expect(log.string).to be_empty
     end
   end
 
